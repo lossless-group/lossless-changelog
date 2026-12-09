@@ -24,6 +24,7 @@ import dailyBase from "../stream/_daily.json";
 import headsBase from "../stream/_heads.json";
 import manifestRaw from "../config/streams.yaml?raw";
 import { parse as parseYaml } from "yaml";
+import { gh, remember, resting, token } from "./github";
 
 type CommitsRaw = { repos: Record<string, { commits: number; additions: number; deletions: number; weeks: number[][] }> };
 type LinesRaw = { repos: Record<string, Record<string, number>> };
@@ -65,7 +66,6 @@ const contentRepos = new Set(active.filter((s) => s.kind === "content").map((s) 
 const contextRepos = new Set(active.filter((s) => s.kind === "context").map((s) => s.repo.toLowerCase()));
 
 const env = (k: string): string | undefined => (import.meta.env as any)[k] ?? process.env[k];
-const token = () => env("GITHUB_TOKEN") ?? env("GITHUB_API_TOKEN");
 const pinned = () => env("CONTENT_SOURCE") === "baseline";
 
 /* ------------------------------------------- sync-line-classes.mjs, mirrored -- */
@@ -98,33 +98,6 @@ function weekKey(day: string): number {
 
 /* ----------------------------------------------------------------- GitHub -- */
 
-let inFlight = 0;
-const waiting: (() => void)[] = [];
-async function limited<T>(fn: () => Promise<T>): Promise<T> {
-  if (inFlight >= 8) await new Promise<void>((r) => waiting.push(r));
-  inFlight++;
-  try {
-    return await fn();
-  } finally {
-    inFlight--;
-    waiting.shift()?.();
-  }
-}
-
-function gh(path: string, etag?: string) {
-  return limited(() => {
-    const headers: Record<string, string> = {
-      Accept: "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "lossless-changelog",
-    };
-    const t = token();
-    if (t) headers.Authorization = `Bearer ${t}`;
-    if (etag) headers["If-None-Match"] = etag;
-    return fetch(`https://api.github.com${path}`, { headers, signal: AbortSignal.timeout(15_000) });
-  });
-}
-
 interface CommitDelta {
   day: string;
   additions: number;
@@ -133,16 +106,22 @@ interface CommitDelta {
 }
 
 const details = new Map<string, Promise<CommitDelta | null>>();
-/** One commit's dated, classified line counts. Memoized by sha; merges are skipped. */
+/**
+ * One commit's dated, classified line counts; merges are skipped. A commit
+ * never changes, so this is fetched once for every instance (github.ts) and
+ * memoized here per instance. The key carries the classifier inputs that can
+ * change between deploys (the repo's kind and excludes).
+ */
 function commitDelta(repo: string, sha: string): Promise<CommitDelta | null> {
   const key = `${repo}@${sha}`;
+  const rules = `${contentRepos.has(repo.toLowerCase()) ? "content" : contextRepos.has(repo.toLowerCase()) ? "context" : "code"}:${(excludesOf.get(repo.toLowerCase()) ?? []).join(",")}`;
   if (!details.has(key)) {
     details.set(
       key,
-      (async () => {
-        const res = await gh(`/repos/${repo}/commits/${sha}`);
+      remember(`delta:v1:${rules}:${key}`, async () => {
+        const res = await gh(`/repos/${repo}/commits/${sha}`, { conditional: false });
         if (!res.ok) throw new Error(`GitHub ${res.status} reading commit ${sha.slice(0, 7)}`);
-        const c = await res.json();
+        const c = res.json();
         if ((c.parents?.length ?? 0) > 1) return null; // --no-merges
         // A commit that only touched `exclude:` paths is another repo's work.
         const files = (c.files ?? []) as { filename: string }[];
@@ -156,7 +135,7 @@ function commitDelta(repo: string, sha: string): Promise<CommitDelta | null> {
           deletions: c.stats?.deletions ?? 0,
           kinds,
         };
-      })().catch((e) => {
+      }).catch((e) => {
         details.delete(key);
         throw e;
       }),
@@ -205,14 +184,17 @@ async function syncRepo(repo: string, st: RepoState): Promise<boolean> {
     st.checked = Date.now();
     return false;
   }
-  const res = await gh(`/repos/${repo}/commits/${encodeURIComponent(st.ref)}`, st.etag);
-  if (res.status === 304) {
+  // Just the sha, conditional on the last ETag any instance saw.
+  const res = await gh(`/repos/${repo}/commits/${encodeURIComponent(st.ref)}`, {
+    accept: "application/vnd.github.sha",
+  });
+  if (!res.ok) throw new Error(`GitHub ${res.status} resolving ${repo}@${st.ref}`);
+  const etag = res.etag;
+  if (etag && etag === st.etag) {
     st.checked = Date.now();
     return false;
   }
-  if (!res.ok) throw new Error(`GitHub ${res.status} resolving ${repo}@${st.ref}`);
-  const sha = (await res.json()).sha as string;
-  const etag = res.headers.get("etag") ?? undefined;
+  const sha = res.text.trim();
 
   if (sha === st.head || (sha === st.base && !st.deltas.length)) {
     st.head = sha;
@@ -225,10 +207,14 @@ async function syncRepo(repo: string, st: RepoState): Promise<boolean> {
   if (sha !== st.base) {
     // `commits` here are the ones reachable from the head and not from the
     // base, even when history diverged — exactly the work done since the scan.
-    const cmp = await gh(`/repos/${repo}/compare/${st.base}...${sha}`);
-    if (!cmp.ok) throw new Error(`GitHub ${cmp.status} comparing ${repo}`);
-    const commits = ((await cmp.json()).commits ?? []) as { sha: string }[];
-    deltas = (await Promise.all(commits.map((c) => commitDelta(repo, c.sha)))).filter(
+    // Two fixed shas: the answer never changes, so the fleet asks once.
+    const base = st.base;
+    const commits = await remember(`compare:${repo}:${base}...${sha}`, async () => {
+      const cmp = await gh(`/repos/${repo}/compare/${base}...${sha}`, { conditional: false });
+      if (!cmp.ok) throw new Error(`GitHub ${cmp.status} comparing ${repo}`);
+      return ((cmp.json().commits ?? []) as { sha: string }[]).map((c) => c.sha);
+    });
+    deltas = (await Promise.all(commits.map((c) => commitDelta(repo, c)))).filter(
       (d): d is CommitDelta => !!d && !!d.day,
     );
   }
@@ -246,6 +232,7 @@ let inflight: Promise<void> | null = null;
 export function syncActivity(): Promise<void> {
   if (pinned() || !token()) return Promise.resolve();
   inflight ??= (async () => {
+    if (await resting()) return;
     const now = Date.now();
     const stale = [...state].filter(([, st]) => now - st.checked >= TTL);
     const results = await Promise.allSettled(stale.map(([repo, st]) => syncRepo(repo, st)));

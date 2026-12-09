@@ -14,29 +14,20 @@ import { waitUntil } from '@vercel/functions';
 import { SOURCES, TTL, forgetStreams } from '../../lib/corpus';
 import { countsPush, forgetRepos } from '../../lib/activity';
 import { verify } from '../../lib/hook-signature';
+import { gh } from '../../lib/github';
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
 
 const env = (k: string): string | undefined => (import.meta.env as any)[k] ?? process.env[k];
 
-/** The changed paths of a push, or null when we can't tell. */
+/** The changed paths of a push, or null when we can't tell (or the token is resting). */
 async function changedPaths(repo: string, before?: string, after?: string): Promise<string[] | null> {
   if (!before || !after || /^0+$/.test(before) || /^0+$/.test(after)) return null;
-  const headers: Record<string, string> = {
-    Accept: 'application/vnd.github+json',
-    'X-GitHub-Api-Version': '2022-11-28',
-    'User-Agent': 'lossless-changelog',
-  };
-  const t = env('GITHUB_TOKEN') ?? env('GITHUB_API_TOKEN');
-  if (t) headers.Authorization = `Bearer ${t}`;
   try {
-    const res = await fetch(`https://api.github.com/repos/${repo}/compare/${before}...${after}`, {
-      headers,
-      signal: AbortSignal.timeout(10_000),
-    });
+    const res = await gh(`/repos/${repo}/compare/${before}...${after}`, { conditional: false });
     if (!res.ok) return null;
-    const files = ((await res.json()).files ?? []) as { filename: string; previous_filename?: string }[];
+    const files = (res.json().files ?? []) as { filename: string; previous_filename?: string }[];
     if (files.length >= 300) return null; // GitHub truncates compare at 300 files
     return files.flatMap((f) => [f.filename, f.previous_filename].filter((p): p is string => !!p));
   } catch {

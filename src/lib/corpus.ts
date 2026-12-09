@@ -26,6 +26,7 @@
  */
 import manifestRaw from "../config/streams.yaml?raw";
 import { parse as parseYaml } from "yaml";
+import { gh, remember, resting, token } from "./github";
 
 const BASELINE = import.meta.glob<string>("../stream/**/*.md", {
   eager: true,
@@ -46,7 +47,6 @@ export const SOURCES: StreamSource[] = (parseYaml(manifestRaw).streams as Stream
 );
 
 const env = (k: string): string | undefined => (import.meta.env as any)[k] ?? process.env[k];
-const token = () => env("GITHUB_TOKEN") ?? env("GITHUB_API_TOKEN");
 // CONTENT_SOURCE=baseline pins the committed copy: offline dev, and builds.
 const pinned = () => env("CONTENT_SOURCE") === "baseline";
 
@@ -95,46 +95,21 @@ export function forgetStreams(slugs: string[]) {
 
 /* ----------------------------------------------------------------- GitHub -- */
 
-// At most 8 requests in flight, as in the toolkit and client-portals-site.
-let active = 0;
-const queue: (() => void)[] = [];
-async function limited<T>(fn: () => Promise<T>): Promise<T> {
-  if (active >= 8) await new Promise<void>((r) => queue.push(r));
-  active++;
-  try {
-    return await fn();
-  } finally {
-    active--;
-    queue.shift()?.();
-  }
-}
-
-function gh(path: string, init: { etag?: string; raw?: boolean } = {}) {
-  return limited(() => {
-    const headers: Record<string, string> = {
-      Accept: init.raw ? "application/vnd.github.raw" : "application/vnd.github+json",
-      "X-GitHub-Api-Version": "2022-11-28",
-      "User-Agent": "lossless-changelog",
-    };
-    const t = token();
-    if (t) headers.Authorization = `Bearer ${t}`;
-    if (init.etag) headers["If-None-Match"] = init.etag;
-    return fetch(`https://api.github.com${path}`, { headers, signal: AbortSignal.timeout(15_000) });
-  });
-}
-
+/**
+ * One file's source text. A blob is addressed by its sha, so it is fetched
+ * once for every instance (see github.ts) and memoized here per instance.
+ */
 const blobs = new Map<string, Promise<string>>();
-/** One file's source text, memoized by its content-addressed sha. */
 function blobText(repo: string, sha: string): Promise<string> {
   const key = `${repo}@${sha}`;
   if (!blobs.has(key)) {
     blobs.set(
       key,
-      (async () => {
-        const res = await gh(`/repos/${repo}/git/blobs/${sha}`, { raw: true });
+      remember(`blob:${key}`, async () => {
+        const res = await gh(`/repos/${repo}/git/blobs/${sha}`, { raw: true, conditional: false });
         if (!res.ok) throw new Error(`GitHub ${res.status} reading blob ${sha}`);
-        return res.text();
-      })().catch((e) => {
+        return res.text;
+      }).catch((e) => {
         blobs.delete(key);
         throw e;
       }),
@@ -175,13 +150,15 @@ export const TTL = 60_000;
 
 async function syncStream(s: StreamSource, st: StreamState): Promise<boolean> {
   const dir = s.path.replace(/\/$/, "");
-  const res = await gh(`/repos/${s.repo}/contents/${dir}?ref=${encodeURIComponent(s.ref)}`, { etag: st.etag });
-  if (res.status === 304) {
+  // Conditional on the last ETag any instance saw. When the listing is the
+  // one this instance already holds, there is nothing to do.
+  const res = await gh(`/repos/${s.repo}/contents/${dir}?ref=${encodeURIComponent(s.ref)}`);
+  if (!res.ok) throw new Error(`GitHub ${res.status} listing ${s.repo}:${s.ref}/${dir}`);
+  if (res.etag && res.etag === st.etag) {
     st.checked = Date.now();
     return false;
   }
-  if (!res.ok) throw new Error(`GitHub ${res.status} listing ${s.repo}:${s.ref}/${dir}`);
-  const listing = await res.json();
+  const listing = res.json();
   if (!Array.isArray(listing)) throw new Error(`${s.slug}: expected a directory listing`);
 
   // Build the whole next snapshot before touching the held one: a failed fetch
@@ -206,7 +183,7 @@ async function syncStream(s: StreamSource, st: StreamState): Promise<boolean> {
   const changed =
     next.size !== st.files.size || [...next].some(([name, h]) => st.files.get(name)?.sha !== h.sha);
   if (changed) st.files = next;
-  st.etag = res.headers.get("etag") ?? undefined;
+  st.etag = res.etag;
   st.checked = Date.now();
   return changed;
 }
@@ -216,7 +193,9 @@ let inflight: Promise<void> | null = null;
 /**
  * Bring every stale stream up to its source. Cheap when nothing moved: one
  * conditional request per stream per minute, and GitHub doesn't count a 304
- * against the rate limit. Concurrent callers share one sync. Never throws.
+ * against the rate limit. The ETags and blobs are shared by every instance
+ * (github.ts), so a cold instance pays for what changed, not for the corpus.
+ * Concurrent callers share one sync. Never throws.
  *
  * Needs a token: 48 streams would spend an anonymous client's hourly 60
  * requests in one pass, so without one the site serves the baseline.
@@ -224,6 +203,7 @@ let inflight: Promise<void> | null = null;
 export function syncCorpus(): Promise<void> {
   if (pinned() || !token()) return Promise.resolve();
   inflight ??= (async () => {
+    if (await resting()) return;
     const now = Date.now();
     const stale = SOURCES.filter((s) => now - state.get(s.slug)!.checked >= TTL);
     const results = await Promise.allSettled(stale.map((s) => syncStream(s, state.get(s.slug)!)));
