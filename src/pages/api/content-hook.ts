@@ -2,19 +2,20 @@
 // lossless-toolkit-site and client-portals-site.
 //
 // The relay forwards { repo, ref, before, after, forced }, signed with
-// RELAY_FORWARD_SECRET. The body is a wake-up, not truth: we find the streams
-// that read the pushed repo and branch and ask GitHub which of their changelog
-// directories the push touched. Every push to such a repo is new commits, so
-// its activity is always forgotten and the `content` tag always purged; the
-// streams are re-listed only when their entries moved.
+// RELAY_FORWARD_SECRET. We find the streams that read the pushed repo and
+// branch and ask GitHub which of their changelog directories the push touched.
+// The pushed head goes into the push ledger (lib/github.ts) for the repo's
+// activity and for each touched stream, so every instance — not only the one
+// this request landed on — syncs exactly those on its next render. Untouched
+// streams keep their head and are never re-listed.
 export const prerender = false;
 
 import type { APIRoute } from 'astro';
 import { waitUntil } from '@vercel/functions';
-import { SOURCES, TTL, forgetStreams } from '../../lib/corpus';
-import { countsPush, forgetRepos } from '../../lib/activity';
+import { SOURCES } from '../../lib/corpus';
+import { COUNTED_REPOS as COUNTED, countsPush } from '../../lib/activity';
 import { verify } from '../../lib/hook-signature';
-import { gh } from '../../lib/github';
+import { gh, recordHeads } from '../../lib/github';
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
@@ -25,7 +26,7 @@ const env = (k: string): string | undefined => (import.meta.env as any)[k] ?? pr
 async function changedPaths(repo: string, before?: string, after?: string): Promise<string[] | null> {
   if (!before || !after || /^0+$/.test(before) || /^0+$/.test(after)) return null;
   try {
-    const res = await gh(`/repos/${repo}/compare/${before}...${after}`, { conditional: false });
+    const res = await gh(`/repos/${repo}/compare/${before}...${after}`);
     if (!res.ok) return null;
     const files = (res.json().files ?? []) as { filename: string; previous_filename?: string }[];
     if (files.length >= 300) return null; // GitHub truncates compare at 300 files
@@ -66,28 +67,30 @@ export const POST: APIRoute = async (context) => {
   const touched = paths ? streams.filter((s) => paths.some((p) => inDir(p, s.path))) : streams;
 
   const slugs = touched.map((s) => s.slug);
-  forgetStreams(slugs);
-  if (counted) forgetRepos([body.repo!]);
+  const after = body.after && !/^0+$/.test(body.after) ? body.after : null;
+  if (after) {
+    const heads: Record<string, string> = Object.fromEntries(slugs.map((slug) => [`stream:${slug}`, after]));
+    const countedRepo = counted ? COUNTED.find((r) => r.toLowerCase() === repo) : undefined;
+    if (countedRepo) heads[`repo:${countedRepo}`] = after;
+    if (Object.keys(heads).length) await recordHeads(heads);
+  }
   if (context.cache.enabled) await context.cache.invalidate({ tags: ['content'] });
 
-  // Warm the front door and each of the repo's streams, so the first reader after a
-  // push doesn't pay for the sync. The pause lets GitHub's API catch up.
-  //
-  // forgetStreams() only reaches THIS instance. Another one can still serve,
-  // and re-cache, its pre-push snapshot until its own check expires. So once
-  // every instance's TTL has run out, purge and warm a second time.
+  // Warm the front door and each touched stream, so the first reader after a
+  // push doesn't pay for the sync. A render that began before the ledger
+  // moved can re-cache an old page, so purge once more a few seconds later.
   const origin = new URL(context.request.url).origin;
   const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
   const warmAll = () =>
     Promise.allSettled(
-      ['/', ...streams.map((s) => `/stream/${s.slug}/`)].map((p) =>
+      ['/', ...touched.map((s) => `/stream/${s.slug}/`)].map((p) =>
         fetch(origin + p, { headers: { 'user-agent': 'content-hook-warmer' } }),
       ),
     );
   const cache = context.cache;
   const warm = sleep(1500)
     .then(warmAll)
-    .then(() => sleep(TTL + 5000))
+    .then(() => sleep(10_000))
     .then(async () => {
       if (cache.enabled) await cache.invalidate({ tags: ['content'] });
       await warmAll();

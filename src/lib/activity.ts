@@ -8,10 +8,12 @@
  * repeat them.
  *
  * What a server can do is ask GitHub for the commits made SINCE that head.
- * `syncActivity()` checks each repo's branch (one conditional request, free
- * when nothing moved), compares the recorded head with the current one, reads
- * each new commit's files, and folds them into the same three shapes with the
- * same classifier sync-line-classes.mjs uses. The pages read the merged
+ * `syncActivity()` reads each repo's head from the push ledger (github.ts),
+ * which only a push moves. When a repo moved, it lists the commits between
+ * the recorded head and the new one, reads each new commit's files, and folds
+ * them into the same three shapes with the same classifier
+ * sync-line-classes.mjs uses. Every one of those reads is addressed by a sha,
+ * so the whole fleet makes it once. The pages read the merged
  * result through lib/commits.ts, lib/daily.ts and lib/lines.ts, so the
  * headline, the strip and the stats area all move on a push.
  *
@@ -24,7 +26,7 @@ import dailyBase from "../stream/_daily.json";
 import headsBase from "../stream/_heads.json";
 import manifestRaw from "../config/streams.yaml?raw";
 import { parse as parseYaml } from "yaml";
-import { gh, remember, resting, token } from "./github";
+import { gh, headOf, ledgerStamp, remember, token } from "./github";
 
 type CommitsRaw = { repos: Record<string, { commits: number; additions: number; deletions: number; weeks: number[][] }> };
 type LinesRaw = { repos: Record<string, Record<string, number>> };
@@ -119,7 +121,7 @@ function commitDelta(repo: string, sha: string): Promise<CommitDelta | null> {
     details.set(
       key,
       remember(`delta:v1:${rules}:${key}`, async () => {
-        const res = await gh(`/repos/${repo}/commits/${sha}`, { conditional: false });
+        const res = await gh(`/repos/${repo}/commits/${sha}`);
         if (!res.ok) throw new Error(`GitHub ${res.status} reading commit ${sha.slice(0, 7)}`);
         const c = res.json();
         if ((c.parents?.length ?? 0) > 1) return null; // --no-merges
@@ -152,8 +154,6 @@ interface RepoState {
   base?: string;
   /** The head the current overlay reflects. */
   head?: string;
-  etag?: string;
-  checked: number;
   deltas: CommitDelta[];
 }
 
@@ -161,45 +161,19 @@ const heads = (headsBase as HeadsRaw).repos ?? {};
 const state = new Map<string, RepoState>(
   [...REPOS].map(([repo, ref]) => {
     const h = heads[repo];
-    return [repo, { ref, base: h?.ref === ref ? h.sha : undefined, head: undefined, checked: 0, deltas: [] }];
+    return [repo, { ref, base: h?.ref === ref ? h.sha : undefined, head: undefined, deltas: [] }];
   }),
 );
 
 let version = 0;
 export const activityVersion = () => version;
 
-/** Make the next sync re-check these repos at once. Called by the hook. */
-export function forgetRepos(repos: string[]) {
-  for (const r of repos) {
-    const st = [...state].find(([k]) => k.toLowerCase() === r.toLowerCase())?.[1];
-    if (st) st.checked = 0;
-  }
-}
-
-const TTL = 60_000;
-
 async function syncRepo(repo: string, st: RepoState): Promise<boolean> {
   // No recorded base: nothing to diff against until the next stats sync.
-  if (!st.base) {
-    st.checked = Date.now();
-    return false;
-  }
-  // Just the sha, conditional on the last ETag any instance saw.
-  const res = await gh(`/repos/${repo}/commits/${encodeURIComponent(st.ref)}`, {
-    accept: "application/vnd.github.sha",
-  });
-  if (!res.ok) throw new Error(`GitHub ${res.status} resolving ${repo}@${st.ref}`);
-  const etag = res.etag;
-  if (etag && etag === st.etag) {
-    st.checked = Date.now();
-    return false;
-  }
-  const sha = res.text.trim();
-
+  if (!st.base) return false;
+  const sha = await headOf(`repo:${repo}`, repo, st.ref);
   if (sha === st.head || (sha === st.base && !st.deltas.length)) {
     st.head = sha;
-    st.etag = etag;
-    st.checked = Date.now();
     return false;
   }
 
@@ -210,7 +184,7 @@ async function syncRepo(repo: string, st: RepoState): Promise<boolean> {
     // Two fixed shas: the answer never changes, so the fleet asks once.
     const base = st.base;
     const commits = await remember(`compare:${repo}:${base}...${sha}`, async () => {
-      const cmp = await gh(`/repos/${repo}/compare/${base}...${sha}`, { conditional: false });
+      const cmp = await gh(`/repos/${repo}/compare/${base}...${sha}`);
       if (!cmp.ok) throw new Error(`GitHub ${cmp.status} comparing ${repo}`);
       return ((cmp.json().commits ?? []) as { sha: string }[]).map((c) => c.sha);
     });
@@ -221,33 +195,41 @@ async function syncRepo(repo: string, st: RepoState): Promise<boolean> {
 
   st.deltas = deltas;
   st.head = sha;
-  st.etag = etag;
-  st.checked = Date.now();
   return true;
 }
 
+/** The ledger stamp this instance last brought every repo up to. */
+let seen = -1;
 let inflight: Promise<void> | null = null;
 
-/** Bring every stale repo's overlay up to its branch head. Never throws. */
+/**
+ * Bring every repo whose ledger head moved up to that head. When no push has
+ * landed since this instance last synced, this is one cache read and no
+ * GitHub call. Never throws.
+ */
 export function syncActivity(): Promise<void> {
   if (pinned() || !token()) return Promise.resolve();
   inflight ??= (async () => {
-    if (await resting()) return;
-    const now = Date.now();
-    const stale = [...state].filter(([, st]) => now - st.checked >= TTL);
-    const results = await Promise.allSettled(stale.map(([repo, st]) => syncRepo(repo, st)));
+    const stamp = await ledgerStamp();
+    if (stamp === seen) return;
     let changed = 0;
-    results.forEach((r, i) => {
-      if (r.status === "fulfilled") changed += r.value ? 1 : 0;
-      else {
-        stale[i][1].checked = Date.now();
-        console.warn(`[activity] ${stale[i][0]}: ${(r.reason as Error).message}`);
-      }
-    });
+    let rested = false;
+    await Promise.all(
+      [...state].map(async ([repo, st]) => {
+        try {
+          if (await syncRepo(repo, st)) changed++;
+        } catch (e) {
+          rested ||= /resting/.test((e as Error).message);
+          console.warn(`[activity] ${repo}: ${(e as Error).message}`);
+        }
+      }),
+    );
+    // Failures retry on the next push; floor waits retry on the next render.
+    if (!rested) seen = stamp;
     if (changed) {
       version++;
       merged = null;
-      console.log(`[activity] ${changed} of ${stale.length} checked repos moved`);
+      console.log(`[activity] ${changed} repos moved`);
     }
   })().finally(() => {
     inflight = null;
